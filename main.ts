@@ -1,9 +1,15 @@
-// Two-phase Rubik's Cube solver (Kociemba), written from scratch.
+// Two-phase Rubik's Cube solver (Kociemba), written from scratch. v2.
 // Phase 1 orients all corners/edges and puts the middle-slice edges in
 // place; phase 2 solves inside <U,D,R2,L2,F2,B2>. Pruning tables are
 // generated at runtime by BFS, so the repo ships no tables. The search
 // is budgeted by WORK (node counts), never by the clock, so two runs
 // write byte-identical answers.
+// v2 changes over v1 (practice 645,160 -> 675,609): the phase-1 DFS keeps
+// only one order for commuting opposite-face moves (U D == D U), which
+// removes every duplicate subtree; a joint twist x flip pruning table
+// tightens the phase-1 bound; the search runs in two passes (phase-1
+// depth <= 12, then 13) so shallow G1 nodes are never starved; corner
+// permutation is replayed at G1 nodes instead of tracked in the loop.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -171,33 +177,38 @@ function buildMoveTables() {
 }
 
 // ---------- pruning tables (BFS at runtime) ----------
-function bfs(n, moves, next, start) {
-  const d = new Uint8Array(n);
+const M18 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
+const P2M = [0, 1, 2, 9, 10, 11, 4, 13, 7, 16]; // U,D,R2,L2,F2,B2
+// Pair BFS: state = a*n2 + b, moves via tables T1 (a) and T2 (b). Decodes the
+// state once (one division) instead of once per transition.
+function bfsPair(T1, n1, T2, n2, moves, start) {
+  const d = new Uint8Array(n1 * n2);
   d.fill(255);
-  const q = new Int32Array(n);
+  const q = new Int32Array(n1 * n2);
   d[start] = 0;
   let h = 0, t = 0;
   q[t++] = start;
   while (h < t) {
     const s = q[h++], nd = d[s] + 1;
+    const a = (s / n2) | 0, b = s % n2, a18 = a * 18, b18 = b * 18;
     for (let k = 0; k < moves.length; k++) {
-      const ns = next(s, moves[k]);
+      const m = moves[k], ns = T1[a18 + m] * n2 + T2[b18 + m];
       if (d[ns] === 255) { d[ns] = nd; q[t++] = ns; }
     }
   }
   return d;
 }
-const M18 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
-const P2M = [0, 1, 2, 9, 10, 11, 4, 13, 7, 16]; // U,D,R2,L2,F2,B2
 // The solved cube has slice coordinate 494 (slice edges at positions
 // 8..11), so phase-1 pruning BFS starts there, not at 0.
 const SL_SOLVED = 494;
-let STP, SFP, CPMEP, EPMEP;
+let STP, SFP, TWF, CPMEP, EPMEP;
 function buildPruning() {
-  STP = bfs(495 * 2187, M18, (s, m) => SM[((s / 2187) | 0) * 18 + m] * 2187 + TM[(s % 2187) * 18 + m], SL_SOLVED * 2187);
-  SFP = bfs(495 * 2048, M18, (s, m) => SM[((s / 2048) | 0) * 18 + m] * 2048 + FM[(s % 2048) * 18 + m], SL_SOLVED * 2048);
-  CPMEP = bfs(40320 * 24, P2M, (s, m) => CPM[((s / 24) | 0) * 18 + m] * 24 + MPM[(s % 24) * 18 + m], 0);
-  EPMEP = bfs(40320 * 24, P2M, (s, m) => EPM[((s / 24) | 0) * 18 + m] * 24 + MPM[(s % 24) * 18 + m], 0);
+  STP = bfsPair(SM, 495, TM, 2187, M18, SL_SOLVED * 2187);
+  SFP = bfsPair(SM, 495, FM, 2048, M18, SL_SOLVED * 2048);
+  // Joint twist x flip table (ignores slice): a third phase-1 lower bound.
+  TWF = bfsPair(TM, 2187, FM, 2048, M18, 0);
+  CPMEP = bfsPair(CPM, 40320, MPM, 24, P2M, 0);
+  EPMEP = bfsPair(EPM, 40320, MPM, 24, P2M, 0);
 }
 
 // ---------- search (budgeted by nodes, never by clock) ----------
@@ -206,78 +217,107 @@ function buildPruning() {
 // completion. The best total found within the node budget wins. A deep
 // single DFS is a trap: it dives to the depth limit and only meets G1
 // at the bottom, with no room left for phase 2.
-let nodes = 0, nodeLimit = 0, solvedDepth = 0;
+let nodes = 0, nodeLimit = 0, solvedDepth = 0, maxD1 = 12;
 let best = null, bestLen = 99;
 const BUDGET = { tag: 'budget' };
+const P2CAP = { tag: 'p2cap' };
+const P2_NODE_CAP = 200000; // one G1 node's phase-2 may never eat the budget
+let p2start = 0;
 const path = new Int8Array(48);
-let ep0 = null; // the cube's starting edge permutation (for G1 replay)
-// Edges-only move application (phase-1 path replay at G1 nodes).
+let ep0 = null, cp0 = null; // the cube's starting edge/corner perms (G1 replay)
+// Edges/corners-only move application (phase-1 path replay at G1 nodes).
 const _e = new Array(12);
 function applyEp(ep, m) {
   const M = MV[m].ep;
   for (let i = 0; i < 12; i++) _e[i] = ep[M[i]];
   for (let i = 0; i < 12; i++) ep[i] = _e[i];
 }
+const _c = new Array(8);
+function applyCp(cp, m) {
+  const M = MV[m].cp;
+  for (let i = 0; i < 8; i++) _c[i] = cp[M[i]];
+  for (let i = 0; i < 8; i++) cp[i] = _c[i];
+}
 function p2(cp, ep, me, depth, maxD, prev, base) {
   nodes++;
   if ((nodes & 511) === 0 && nodes > nodeLimit) throw BUDGET;
+  if (nodes - p2start > P2_NODE_CAP) throw P2CAP;
   if (cp === 0 && ep === 0 && me === 0) { solvedDepth = base + depth; return true; }
   if (depth === maxD) return false;
   const pr = CPMEP[cp * 24 + me], pr2 = EPMEP[ep * 24 + me];
   if ((pr > pr2 ? pr : pr2) > maxD - depth) return false;
+  const cb = cp * 18, eb = ep * 18, mb = me * 18;
   for (let k = 0; k < 10; k++) {
     const m = P2M[k], f = (m / 3) | 0;
     if (f === prev) continue;
+    if (prev >= 0 && prev < 3 && f === prev + 3) continue; // U D == D U: one order
     path[base + depth] = m;
-    if (p2(CPM[cp * 18 + m], EPM[ep * 18 + m], MPM[me * 18 + m], depth + 1, maxD, f, base)) return true;
+    if (p2(CPM[cb + m], EPM[eb + m], MPM[mb + m], depth + 1, maxD, f, base)) return true;
   }
   return false;
 }
-function p1enum(tw, fl, sl, cp, depth, prev) {
+function p1enum(tw, fl, sl, depth, prev) {
   nodes++;
   if ((nodes & 511) === 0 && nodes > nodeLimit) throw BUDGET;
-  const pr = STP[sl * 2187 + tw], pr2 = SFP[sl * 2048 + fl];
-  const p = pr > pr2 ? pr : pr2;
-  if (p > 12 - depth) return;
-  if (depth + p >= bestLen) return; // cannot beat the best total
+  // Prune on the tightest of the three phase-1 lower bounds (short-circuit).
+  const r = maxD1 - depth < bestLen - 1 - depth ? maxD1 - depth : bestLen - 1 - depth;
+  if (STP[sl * 2187 + tw] > r) return;
+  if (SFP[sl * 2048 + fl] > r) return;
+  if (TWF[tw * 2048 + fl] > r) return;
   if (tw === 0 && fl === 0 && sl === SL_SOLVED) {
-    // In G1: replay the phase-1 path to get the phase-2 edge coords
+    // In G1: replay the phase-1 path to get cp and the phase-2 edge coords
     // (the UD/slice edge split is only defined once the slice is in place).
+    // cp is not tracked during enumeration; the replay is cheap (<= 13 moves)
+    // and only runs at the rare G1 nodes.
     const epR = ep0.slice();
-    for (let k = 0; k < depth; k++) applyEp(epR, path[k]);
+    const cpR = cp0.slice();
+    for (let k = 0; k < depth; k++) { applyEp(epR, path[k]); applyCp(cpR, path[k]); }
+    const cp = permIdx(cpR, 8);
     const ep8 = permIdx(epR.slice(0, 8), 8);
     const me = permIdx(epR.slice(8, 12).map((v) => v - 8), 4);
     const lb2 = Math.max(CPMEP[cp * 24 + me], EPMEP[ep8 * 24 + me]);
     const limit = bestLen < 99 ? bestLen - depth - 1 : 12;
-    for (let d2 = lb2; d2 <= limit; d2++) {
-      if (p2(cp, ep8, me, 0, d2, -1, depth)) {
-        best = Array.from(path.slice(0, solvedDepth));
-        bestLen = solvedDepth;
-        break;
+    p2start = nodes;
+    try {
+      for (let d2 = lb2; d2 <= limit; d2++) {
+        if (p2(cp, ep8, me, 0, d2, -1, depth)) {
+          best = Array.from(path.slice(0, solvedDepth));
+          bestLen = solvedDepth;
+          break;
+        }
       }
-    }
+    } catch (e) { if (e !== P2CAP) throw e; }
     // fall through: keep enumerating deeper G1 nodes
   }
-  if (depth === 12) return;
+  if (depth === maxD1) return;
+  const tb = tw * 18, fb = fl * 18, sb = sl * 18;
   for (let m = 0; m < 18; m++) {
     const f = (m / 3) | 0;
     if (f === prev) continue;
+    // Opposite-face moves commute (U D == D U): keep one order only, so the
+    // DFS never explores the same cube state twice via a swapped pair.
+    if (prev >= 0 && prev < 3 && f === prev + 3) continue;
     path[depth] = m;
-    p1enum(TM[tw * 18 + m], FM[fl * 18 + m], SM[sl * 18 + m], CPM[cp * 18 + m], depth + 1, f);
+    p1enum(TM[tb + m], FM[fb + m], SM[sb + m], depth + 1, f);
   }
 }
 
 // ---------- solve one cube ----------
+// Two passes: first enumerate G1 nodes with phase-1 depth <= 12 to completion
+// (this alone fixes the best over d1 <= 12), then spend the remaining budget
+// on depth-13 G1 nodes with the best bound carried over, so the shallow nodes
+// are never starved by the much larger depth-13 tree.
 const PER_CUBE_CAP = 40000000; // nodes per cube
 function solveCube(cube) {
   const tw = twistOf(cube.co), fl = flipOf(cube.eo), sl = sliceOf(cube.ep);
-  const cp = permIdx(cube.cp, 8);
   ep0 = cube.ep.slice();
+  cp0 = cube.cp.slice();
   best = null;
   bestLen = 99;
   nodeLimit = nodes + PER_CUBE_CAP;
   try {
-    p1enum(tw, fl, sl, cp, 0, -1);
+    maxD1 = 12; p1enum(tw, fl, sl, 0, -1);
+    maxD1 = 13; p1enum(tw, fl, sl, 0, -1);
   } catch (e) {
     if (e !== BUDGET) throw e;
   }
