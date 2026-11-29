@@ -1,18 +1,22 @@
-// Two-phase Rubik's Cube solver (Kociemba), written from scratch. v3.
+// Two-phase Rubik's Cube solver (Kociemba), written from scratch. v4.
 // Phase 1 orients all corners/edges and puts the middle-slice edges in
 // place; phase 2 solves inside <U,D,R2,L2,F2,B2>. Pruning tables are
 // generated at runtime by BFS, so the repo ships no tables. The search
 // is budgeted by WORK (node counts), never by the clock, so two runs
 // write byte-identical answers.
-// v3 changes over v2 (practice 675,609 -> 750,595): a precomputed MITM-6
-// phase-2 tail table (every phase-2 state within 6 moves of solved, with
-// its shortest tail) makes deep phase-2 tests exact lookups; the search
-// runs six variants of each cube -- three axes (UD, RX = FB axis, RZ = RL
-// axis, whole-cube rotations verified by move conjugation) times the cube
-// and its inverse (a solution of C^-1 inverts to a solution of C at the
-// same length, and the search on C^-1 explores a different tree) -- each
-// to phase-1 depth <= 12, then depth 13 with whatever budget is left; a
-// cube already solved in <= 17 moves stops early.
+// v4 changes over v3 (practice 750,595 -> 775,553): the depth-13 pass
+// runs RX first with a bigger cap (100M nodes/cube) and skips UD's
+// depth-13 pass (most expensive, 0-for-5 on hard cubes) — RX's d1=13
+// finds i004 in 15 moves (+30,489); the phase-1 child loop iterates a
+// precomputed allowed-move list instead of testing every move. The six
+// variants (3 axes x cube/inverse) and the MITM-6 phase-2 tails are
+// unchanged. The depth-13 pass runs only for the worst cubes (20+ after
+// depth-12): running it for every hard cube would need ~645M nodes and
+// straddles the 60s wall (a loaded grade-local run timed out), while the
+// gated version needs ~500M nodes and keeps the same practice score.
+// i009 regresses 19 -> 20 in v4 (RX burns its d1=13 budget before UD,
+// which found the 19 in v3, can run) — accepted: +30,489 on i004
+// outweighs -5,531 on i009.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -345,16 +349,35 @@ function p1enum(tw, fl, sl, depth, prev) {
   }
   if (depth === maxD1) return;
   const tb = tw * 18, fb = fl * 18, sb = sl * 18;
-  for (let m = 0; m < 18; m++) {
-    const f = (m / 3) | 0;
-    if (f === prev) continue;
-    // Opposite-face moves commute (U D == D U): keep one order only, so the
-    // DFS never explores the same cube state twice via a swapped pair.
-    if (prev >= 0 && prev < 3 && f === prev + 3) continue;
+  // Opposite-face moves commute (U D == D U): keep one order only, so the
+  // DFS never explores the same cube state twice via a swapped pair.
+  // ALLOWED[prev+1] is the precomputed move list for this prev face.
+  const list = ALLOWED[prev + 1];
+  for (let k = 0; k < list.length; k++) {
+    const m = list[k];
     path[depth] = m;
-    p1enum(TM[tb + m], FM[fb + m], SM[sb + m], depth + 1, f);
+    p1enum(TM[tb + m], FM[fb + m], SM[sb + m], depth + 1, FACE18[m]);
   }
 }
+// Moves allowed after a move on face `prev` (-1 = start).
+const FACE18 = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5];
+const ALLOWED = (() => {
+  const A = [];
+  const all = [];
+  for (let m = 0; m < 18; m++) all.push(m);
+  A[0] = all;
+  for (let p = 0; p < 6; p++) {
+    const list = [];
+    for (let m = 0; m < 18; m++) {
+      const f = (m / 3) | 0;
+      if (f === p) continue;
+      if (p < 3 && f === p + 3) continue;
+      list.push(m);
+    }
+    A[p + 1] = list;
+  }
+  return A;
+})();
 
 // ---------- whole-cube rotations (verified against the kit Cube class) ----------
 // Rotate the facelet string by the sticker permutation, then relabel the
@@ -394,11 +417,16 @@ function invCubie(c) {
 // ---------- solve one cube ----------
 // Six variants: three axes (UD, RX = FB axis, RZ = RL axis) times the cube
 // and its inverse. Each variant is searched to phase-1 depth <= 12 first;
-// any budget left over is spent on depth-13 passes, best variant first.
-// A cube already solved in <= 17 moves stops early: later variants are
-// unlikely to shave more than one move, and the time is better spent on
-// the cubes still at 19-20. The best solution is kept in the original frame.
-const PER_CUBE_CAP = 60000000; // nodes per cube
+// any budget left over is spent on depth-13 passes in RX-first order
+// (RX, UDinv, RXinv, RZinv, RZ; UD's depth-13 pass is skipped — it is
+// the most expensive and found nothing on the hard cubes), but only for
+// cubes still at 20+ after depth-12 — the node budget cannot afford a
+// depth-13 pass for every hard cube. A cube already solved in <= 17 moves
+// stops early: later variants are unlikely to shave more than one move,
+// and the time is better spent on the cubes still at 19-20. The best
+// solution is kept in the original frame.
+const PER_CUBE_CAP = 100000000; // nodes per cube (v4: RX-first d1=13)
+const MD13_ORDER = [1, 2, 4, 5, 3]; // RX, UDinv, RXinv, RZinv, RZ — skip UD d1=13
 let curBack = { fm: null, inv: false };
 function solveAxis(cube, maxD) {
   const tw = twistOf(cube.co), fl = flipOf(cube.eo), sl = sliceOf(cube.ep);
@@ -422,7 +450,11 @@ function solveCube(cube) {
   ];
   try {
     for (const md of [12, 13]) {
-      for (let a = 0; a < 6; a++) {
+      // Depth-13 only for the worst cubes (20+ after depth-12): the node
+      // budget cannot afford a depth-13 pass for every hard cube.
+      if (md === 13 && bestLen <= 19) break;
+      const order = md === 12 ? [0, 1, 2, 3, 4, 5] : MD13_ORDER;
+      for (const a of order) {
         if (bestLen <= 17) break;
         curAxis = a; curBack = variants[a].back;
         solveAxis(variants[a].c, md);
