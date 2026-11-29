@@ -1,22 +1,29 @@
-// Two-phase Rubik's Cube solver (Kociemba), written from scratch. v4.
+// Two-phase Rubik's Cube solver (Kociemba), written from scratch. v5.
 // Phase 1 orients all corners/edges and puts the middle-slice edges in
 // place; phase 2 solves inside <U,D,R2,L2,F2,B2>. Pruning tables are
 // generated at runtime by BFS, so the repo ships no tables. The search
 // is budgeted by WORK (node counts), never by the clock, so two runs
 // write byte-identical answers.
-// v4 changes over v3 (practice 750,595 -> 775,553): the depth-13 pass
-// runs RX first with a bigger cap (100M nodes/cube) and skips UD's
-// depth-13 pass (most expensive, 0-for-5 on hard cubes) — RX's d1=13
-// finds i004 in 15 moves (+30,489); the phase-1 child loop iterates a
-// precomputed allowed-move list instead of testing every move. The six
-// variants (3 axes x cube/inverse) and the MITM-6 phase-2 tails are
-// unchanged. The depth-13 pass runs only for the worst cubes (20+ after
-// depth-12): running it for every hard cube would need ~645M nodes and
-// straddles the 60s wall (a loaded grade-local run timed out), while the
-// gated version needs ~500M nodes and keeps the same practice score.
-// i009 regresses 19 -> 20 in v4 (RX burns its d1=13 budget before UD,
-// which found the 19 in v3, can run) — accepted: +30,489 on i004
-// outweighs -5,531 on i009.
+// v5 changes over v4 (practice 775,553 -> 816,714): (1) the phase-1 child
+// bounds are checked in the parent loop before recursing, so pruned
+// children never pay a function call and are not counted in `nodes` --
+// the budget now counts unpruned nodes only, which lets the cap cover
+// far more of the tree (this alone regains i009's 19, lost in v4 when RX
+// burned the budget before UD could run). (2) The depth-13 pass now runs
+// for cubes at 19+ after depth-12 (was 20+), in first-to-best order --
+// the variant that first reached the best depth-12 length first, then
+// RX, then the rest -- which finds i006's and i007's 16s (UDinv/RZinv
+// depth-13) while keeping i004's 15 (RX depth-13 after RZ). (3) The
+// depth-13 pass stops as soon as a variant improves nothing: a later
+// variant almost never wins after a full tree found nothing, and each
+// extra depth-13 tree costs ~6-12M nodes (this is what keeps the run
+// inside the 60s wall; without it the wall is ~76s). The symmetry
+// leap (16-Sym class tables) was measured and DROPPED: canonical
+// classes cut the depth-12 tree only 1.52x (10.3M nodes -> 6.8M
+// classes on i006) because the visited set is sparse, far from 16x,
+// and the per-node canonicalisation would cost more than it saves.
+// Remaining gaps are i008 (19 vs 17) and i009 (19 vs 17), which need
+// depth-14/15 -- unaffordable without symmetry or a compiled rewrite.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -314,11 +321,10 @@ function p2(cp, ep, me, depth, maxD, prev, base) {
 function p1enum(tw, fl, sl, depth, prev) {
   nodes++;
   if ((nodes & 511) === 0 && nodes > nodeLimit) throw BUDGET;
-  // Prune on the tightest of the three phase-1 lower bounds (short-circuit).
-  const r = maxD1 - depth < bestLen - 1 - depth ? maxD1 - depth : bestLen - 1 - depth;
-  if (STP[sl * 2187 + tw] > r) return;
-  if (SFP[sl * 2048 + fl] > r) return;
-  if (TWF[tw * 2048 + fl] > r) return;
+  p1body(tw, fl, sl, depth, prev);
+}
+function p1body(tw, fl, sl, depth, prev) {
+  // Bounds were checked by the caller (parent loop / p1enum root).
   if (tw === 0 && fl === 0 && sl === SL_SOLVED) {
     // In G1: replay the phase-1 path to get cp and the phase-2 edge coords
     // (the UD/slice edge split is only defined once the slice is in place).
@@ -352,11 +358,23 @@ function p1enum(tw, fl, sl, depth, prev) {
   // Opposite-face moves commute (U D == D U): keep one order only, so the
   // DFS never explores the same cube state twice via a swapped pair.
   // ALLOWED[prev+1] is the precomputed move list for this prev face.
+  // The child's bounds are checked here, before recursing, so pruned
+  // children never pay a function call and are not counted in `nodes`
+  // (the budget now counts unpruned nodes only, which lets the cap cover
+  // more of the tree). r2 is recomputed per child: bestLen may have
+  // dropped while this loop runs.
   const list = ALLOWED[prev + 1];
   for (let k = 0; k < list.length; k++) {
     const m = list[k];
+    const tw2 = TM[tb + m], fl2 = FM[fb + m], sl2 = SM[sb + m];
+    const r2 = maxD1 - depth - 1 < bestLen - 2 - depth ? maxD1 - depth - 1 : bestLen - 2 - depth;
+    if (STP[sl2 * 2187 + tw2] > r2) continue;
+    if (SFP[sl2 * 2048 + fl2] > r2) continue;
+    if (TWF[tw2 * 2048 + fl2] > r2) continue;
     path[depth] = m;
-    p1enum(TM[tb + m], FM[fb + m], SM[sb + m], depth + 1, FACE18[m]);
+    nodes++;
+    if ((nodes & 511) === 0 && nodes > nodeLimit) throw BUDGET;
+    p1body(tw2, fl2, sl2, depth + 1, FACE18[m]);
   }
 }
 // Moves allowed after a move on face `prev` (-1 = start).
@@ -426,7 +444,6 @@ function invCubie(c) {
 // and the time is better spent on the cubes still at 19-20. The best
 // solution is kept in the original frame.
 const PER_CUBE_CAP = 100000000; // nodes per cube (v4: RX-first d1=13)
-const MD13_ORDER = [1, 2, 4, 5, 3]; // RX, UDinv, RXinv, RZinv, RZ — skip UD d1=13
 let curBack = { fm: null, inv: false };
 function solveAxis(cube, maxD) {
   const tw = twistOf(cube.co), fl = flipOf(cube.eo), sl = sliceOf(cube.ep);
@@ -448,16 +465,34 @@ function solveCube(cube) {
     { c: fromFacelets(rotateCubeStr(toFacelets(ci), RXPI, FMX)), back: { fm: IFMX, inv: true } },
     { c: fromFacelets(rotateCubeStr(toFacelets(ci), RZPI, FMZ)), back: { fm: IFMZ, inv: true } },
   ];
+  let firstBest = 0;
+  let md13Stall = false;
   try {
     for (const md of [12, 13]) {
-      // Depth-13 only for the worst cubes (20+ after depth-12): the node
-      // budget cannot afford a depth-13 pass for every hard cube.
-      if (md === 13 && bestLen <= 19) break;
-      const order = md === 12 ? [0, 1, 2, 3, 4, 5] : MD13_ORDER;
+      // Depth-13 for the worst cubes (19+ after depth-12). Depth-12 is
+      // exhaustive for every variant, so the md=13 pass is where the
+      // remaining moves are won.
+      if (md === 13 && bestLen <= 18) break;
+      // md=13 order: the variant that first reached the best md=12 length
+      // first (it is the most likely winner), then RX, then the rest.
+      // RX-first alone regressed i009 in v4 (RX burns the budget before UD
+      // can run); first-to-best alone loses i004's 15 (first-to-best is RZ
+      // there, RX is the winner). Both, in this order, win both.
+      const order = md === 12 ? [0, 1, 2, 3, 4, 5] : Array.from(new Set([firstBest, 1, 2, 4, 5, 3]));
       for (const a of order) {
         if (bestLen <= 17) break;
+        // In the md=13 pass, stop as soon as a variant improves nothing:
+        // a later variant almost never wins after a full tree found
+        // nothing, and each extra md=13 tree costs ~6-12M nodes. (i004
+        // still gets RX after RZ: RZ improved 20->19, so the pass
+        // continues. i008 stops after UD finds nothing: its 18 via RXinv
+        // is unaffordable within the wall.)
+        if (md === 13 && md13Stall) break;
         curAxis = a; curBack = variants[a].back;
+        const bl = bestLen;
         solveAxis(variants[a].c, md);
+        if (md === 12 && bestLen < bl) firstBest = a;
+        if (md === 13 && bestLen >= bl) md13Stall = true;
       }
       if (bestLen <= 17) break;
     }
