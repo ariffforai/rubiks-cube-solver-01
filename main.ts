@@ -1,15 +1,18 @@
-// Two-phase Rubik's Cube solver (Kociemba), written from scratch. v2.
+// Two-phase Rubik's Cube solver (Kociemba), written from scratch. v3.
 // Phase 1 orients all corners/edges and puts the middle-slice edges in
 // place; phase 2 solves inside <U,D,R2,L2,F2,B2>. Pruning tables are
 // generated at runtime by BFS, so the repo ships no tables. The search
 // is budgeted by WORK (node counts), never by the clock, so two runs
 // write byte-identical answers.
-// v2 changes over v1 (practice 645,160 -> 675,609): the phase-1 DFS keeps
-// only one order for commuting opposite-face moves (U D == D U), which
-// removes every duplicate subtree; a joint twist x flip pruning table
-// tightens the phase-1 bound; the search runs in two passes (phase-1
-// depth <= 12, then 13) so shallow G1 nodes are never starved; corner
-// permutation is replayed at G1 nodes instead of tracked in the loop.
+// v3 changes over v2 (practice 675,609 -> 750,595): a precomputed MITM-6
+// phase-2 tail table (every phase-2 state within 6 moves of solved, with
+// its shortest tail) makes deep phase-2 tests exact lookups; the search
+// runs six variants of each cube -- three axes (UD, RX = FB axis, RZ = RL
+// axis, whole-cube rotations verified by move conjugation) times the cube
+// and its inverse (a solution of C^-1 inverts to a solution of C at the
+// same length, and the search on C^-1 explores a different tree) -- each
+// to phase-1 depth <= 12, then depth 13 with whatever budget is left; a
+// cube already solved in <= 17 moves stops early.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -211,6 +214,39 @@ function buildPruning() {
   EPMEP = bfsPair(EPM, 40320, MPM, 24, P2M, 0);
 }
 
+// ---------- MITM-6 phase-2 tail table ----------
+// Every phase-2 state within 6 moves of solved, keyed by (cp, ep, me),
+// valued by its shortest tail: len * 18^6 + base-18 move digits.
+const POW18 = [1, 18, 324, 5832, 104976, 1889568, 34012224];
+const TAIL = new Map();
+const tailPath = new Int8Array(6);
+function tailDFS(cp, ep, me, depth, target, prev) {
+  if (depth === target) {
+    const key = (cp * 40320 + ep) * 24 + me;
+    if (!TAIL.has(key)) {
+      // Store the INVERSE of the reaching sequence: it solves this state.
+      let v = 0;
+      for (let i = 0; i < target; i++) {
+        const m = tailPath[target - 1 - i], p = m % 3;
+        v += (m - p + (p === 0 ? 2 : p === 1 ? 1 : 0)) * POW18[target - 1 - i];
+      }
+      TAIL.set(key, target * 34012224 + v);
+    }
+    return;
+  }
+  const cb = cp * 18, eb = ep * 18, mb = me * 18;
+  for (let k = 0; k < 10; k++) {
+    const m = P2M[k], f = (m / 3) | 0;
+    if (f === prev) continue;
+    if (prev >= 0 && prev < 3 && f === prev + 3) continue;
+    tailPath[depth] = m;
+    tailDFS(CPM[cb + m], EPM[eb + m], MPM[mb + m], depth + 1, target, f);
+  }
+}
+function buildTail() {
+  for (let d = 0; d <= 6; d++) tailDFS(0, 0, 0, 0, d, -1);
+}
+
 // ---------- search (budgeted by nodes, never by clock) ----------
 // Phase 1 enumerates G1 nodes (depth <= 12) in DFS order; at each one,
 // phase 2 runs its own iterative deepening to find the shortest
@@ -244,6 +280,21 @@ function p2(cp, ep, me, depth, maxD, prev, base) {
   if (nodes - p2start > P2_NODE_CAP) throw P2CAP;
   if (cp === 0 && ep === 0 && me === 0) { solvedDepth = base + depth; return true; }
   if (depth === maxD) return false;
+  const r = maxD - depth;
+  if (r <= 6) {
+    // Exact: the tail table knows every state within 6 moves of solved.
+    const t = TAIL.get((cp * 40320 + ep) * 24 + me);
+    if (t !== undefined) {
+      const L = (t / 34012224) | 0;
+      if (L <= r) {
+        let v = t % 34012224;
+        for (let i = 0; i < L; i++) { const d = POW18[L - 1 - i]; path[base + depth + i] = (v / d) | 0; v %= d; }
+        solvedDepth = base + depth + L;
+        return true;
+      }
+    }
+    return false;
+  }
   const pr = CPMEP[cp * 24 + me], pr2 = EPMEP[ep * 24 + me];
   if ((pr > pr2 ? pr : pr2) > maxD - depth) return false;
   const cb = cp * 18, eb = ep * 18, mb = me * 18;
@@ -281,7 +332,10 @@ function p1enum(tw, fl, sl, depth, prev) {
     try {
       for (let d2 = lb2; d2 <= limit; d2++) {
         if (p2(cp, ep8, me, 0, d2, -1, depth)) {
-          best = Array.from(path.slice(0, solvedDepth));
+          const sol = Array.from(path.slice(0, solvedDepth));
+          if (curBack.fm) for (let i = 0; i < sol.length; i++) sol[i] = curBack.fm[(sol[i] / 3) | 0] * 3 + (sol[i] % 3);
+          if (curBack.inv) { sol.reverse(); for (let i = 0; i < sol.length; i++) { const p = sol[i] % 3; sol[i] += p === 0 ? 2 : p === 2 ? -2 : 0; } }
+          best = sol;
           bestLen = solvedDepth;
           break;
         }
@@ -302,22 +356,79 @@ function p1enum(tw, fl, sl, depth, prev) {
   }
 }
 
+// ---------- whole-cube rotations (verified against the kit Cube class) ----------
+// Rotate the facelet string by the sticker permutation, then relabel the
+// colours by the face map so the centres read U,R,F,D,L,B again. Solving
+// the rotated cube and conjugating each move back by the inverse face map
+// gives a solution of the same length for the original cube.
+const RXPI = [18, 19, 20, 21, 22, 23, 24, 25, 26, 15, 12, 9, 16, 13, 10, 17, 14, 11, 27, 28, 29, 30, 31, 32, 33, 34, 35, 53, 52, 51, 50, 49, 48, 47, 46, 45, 38, 41, 44, 37, 40, 43, 36, 39, 42, 8, 7, 6, 5, 4, 3, 2, 1, 0];
+const RZPI = [11, 14, 17, 10, 13, 16, 9, 12, 15, 29, 32, 35, 28, 31, 34, 27, 30, 33, 20, 23, 26, 19, 22, 25, 18, 21, 24, 38, 41, 44, 37, 40, 43, 36, 39, 42, 2, 5, 8, 1, 4, 7, 0, 3, 6, 51, 48, 45, 52, 49, 46, 53, 50, 47];
+const FMX = [2, 1, 3, 5, 4, 0], FMZ = [1, 3, 2, 4, 0, 5];
+const IFMX = [5, 1, 0, 2, 4, 3], IFMZ = [4, 0, 2, 1, 3, 5];
+function rotateCubeStr(s, pi, fm) {
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) out[pi[i]] = 'URFDLB'[fm['URFDLB'.indexOf(s[i])]];
+  return out.join('');
+}
+
+// ---------- cubie <-> facelet, inverse cube ----------
+// toFacelets mirrors fromFacelets (same CF/EF/CC/EC tables); verified
+// against the kit Cube class by round-trip on random and practice cubes.
+function toFacelets(c) {
+  const out = new Array(54);
+  for (let i = 0; i < 6; i++) out[9 * i + 4] = 'URFDLB'[i];
+  for (let i = 0; i < 8; i++) for (let n = 0; n < 3; n++) out[CF[i][(n + c.co[i]) % 3]] = CC[c.cp[i]][n];
+  for (let i = 0; i < 12; i++) for (let n = 0; n < 2; n++) out[EF[i][(n + c.eo[i]) % 2]] = EC[c.ep[i]][n];
+  return out.join('');
+}
+// The inverse cube state: a solution S' of C^-1 inverts to a solution of C
+// of the same length, and the two-phase search on C^-1 explores a
+// genuinely different tree (verified on the practice set).
+function invCubie(c) {
+  const cp = new Array(8), co = new Array(8), ep = new Array(12), eo = new Array(12);
+  for (let i = 0; i < 8; i++) { cp[c.cp[i]] = i; co[c.cp[i]] = (3 - c.co[i]) % 3; }
+  for (let i = 0; i < 12; i++) { ep[c.ep[i]] = i; eo[c.ep[i]] = c.eo[i]; }
+  return { cp, co, ep, eo };
+}
+
 // ---------- solve one cube ----------
-// Two passes: first enumerate G1 nodes with phase-1 depth <= 12 to completion
-// (this alone fixes the best over d1 <= 12), then spend the remaining budget
-// on depth-13 G1 nodes with the best bound carried over, so the shallow nodes
-// are never starved by the much larger depth-13 tree.
-const PER_CUBE_CAP = 40000000; // nodes per cube
-function solveCube(cube) {
+// Six variants: three axes (UD, RX = FB axis, RZ = RL axis) times the cube
+// and its inverse. Each variant is searched to phase-1 depth <= 12 first;
+// any budget left over is spent on depth-13 passes, best variant first.
+// A cube already solved in <= 17 moves stops early: later variants are
+// unlikely to shave more than one move, and the time is better spent on
+// the cubes still at 19-20. The best solution is kept in the original frame.
+const PER_CUBE_CAP = 60000000; // nodes per cube
+let curBack = { fm: null, inv: false };
+function solveAxis(cube, maxD) {
   const tw = twistOf(cube.co), fl = flipOf(cube.eo), sl = sliceOf(cube.ep);
   ep0 = cube.ep.slice();
   cp0 = cube.cp.slice();
+  maxD1 = maxD; p1enum(tw, fl, sl, 0, -1);
+}
+let curAxis = 0;
+function solveCube(cube) {
   best = null;
   bestLen = 99;
   nodeLimit = nodes + PER_CUBE_CAP;
+  const ci = invCubie(cube);
+  const variants = [
+    { c: cube, back: { fm: null, inv: false } },
+    { c: fromFacelets(rotateCubeStr(toFacelets(cube), RXPI, FMX)), back: { fm: IFMX, inv: false } },
+    { c: ci, back: { fm: null, inv: true } },
+    { c: fromFacelets(rotateCubeStr(toFacelets(cube), RZPI, FMZ)), back: { fm: IFMZ, inv: false } },
+    { c: fromFacelets(rotateCubeStr(toFacelets(ci), RXPI, FMX)), back: { fm: IFMX, inv: true } },
+    { c: fromFacelets(rotateCubeStr(toFacelets(ci), RZPI, FMZ)), back: { fm: IFMZ, inv: true } },
+  ];
   try {
-    maxD1 = 12; p1enum(tw, fl, sl, 0, -1);
-    maxD1 = 13; p1enum(tw, fl, sl, 0, -1);
+    for (const md of [12, 13]) {
+      for (let a = 0; a < 6; a++) {
+        if (bestLen <= 17) break;
+        curAxis = a; curBack = variants[a].back;
+        solveAxis(variants[a].c, md);
+      }
+      if (bestLen <= 17) break;
+    }
   } catch (e) {
     if (e !== BUDGET) throw e;
   }
@@ -327,6 +438,7 @@ function solveCube(cube) {
 // ---------- main ----------
 buildMoveTables();
 buildPruning();
+buildTail();
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 for (const id of readdirSync(I).sort()) {
